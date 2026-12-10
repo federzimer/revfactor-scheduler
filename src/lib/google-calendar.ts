@@ -195,8 +195,9 @@ export async function deleteCalendarEvent(userId: string, eventId: string): Prom
     await calendar.events.delete({ calendarId: 'primary', eventId, sendUpdates: 'none' });
     return true;
   } catch (error) {
-    console.error('Error deleting calendar event:', error);
-    return false;
+    // If a previous attempt removed the provider event, the local delete can safely resume.
+    const code = Number((error as { code?: unknown }).code);
+    return code === 404 || code === 410;
   }
 }
 
