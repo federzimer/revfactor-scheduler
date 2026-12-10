@@ -50,12 +50,15 @@ export async function GET(req: NextRequest) {
         continue;
       }
       console.error(`Error fetching busy range for ${user.email}:`, e);
-      // Transient error — keep the host but treat as having no known busy times.
-      userBusyMap[user.id] = {};
-      bookableUsers.push(user);
+      continue;
     }
   }
 
+  const reservations = await prisma.booking.findMany({
+    where: { date: { gte: from, lte: to }, status: { in: ['pending_calendar', 'confirmed'] },
+      userId: { in: bookableUsers.map(user => user.id) } },
+    select: { date: true, userId: true, startTime: true, endTime: true },
+  });
   const availableDates: string[] = [];
   const fromDate = new Date(from + 'T12:00:00');
   const toDate = new Date(to + 'T12:00:00');
@@ -117,10 +120,10 @@ export async function GET(req: NextRequest) {
       // Check if at least one slot is NOT busy and passes buffer check
       const hasOpenSlot = timeSlots.some((slot) => {
         // Buffer check
-        if (minBufferHours > 0) {
-          const slotStartUTC = localToUTC(`${dateStr}T${slot.start}:00`, userTimezone);
-          if (slotStartUTC < bufferCutoff) return false;
-        }
+        const slotStartUTC = localToUTC(`${dateStr}T${slot.start}:00`, userTimezone);
+        if (slotStartUTC < bufferCutoff) return false;
+        if (reservations.some(b => b.userId === user.id && b.date === dateStr &&
+          b.startTime < slot.end && b.endTime > slot.start)) return false;
         return !isSlotBusy(slot.start, slot.end, dateStr, busyTimes, userTimezone);
       });
 

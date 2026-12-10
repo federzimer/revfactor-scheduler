@@ -78,7 +78,7 @@ export function isSlotBusy(
 
     // Only consider busy times that overlap with the requested date
     // A busy block could span midnight, so check both start and end dates
-    if (busyStartDateStr !== date && busyEndDateStr !== date) return false;
+    if (busyStartDateStr > date || busyEndDateStr < date) return false;
 
     // Convert busy times to minutes since midnight
     const [bsH, bsM] = busyStartTimeStr.split(':').map(Number);
