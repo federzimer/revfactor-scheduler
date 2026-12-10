@@ -154,3 +154,11 @@ Add this iframe wherever you want the booking widget:
 - **Prisma** (SQLite dev / PostgreSQL production)
 - **Google Calendar API** (free/busy + event creation)
 - **Tailwind CSS**
+
+## Booking reservations
+
+Apply `prisma/migrations_manual/0006_prevent_overlapping_bookings.sql` before releasing the booking handler. Resolve existing overlapping active reservations before retrying a rejected migration.
+
+Calendar confirmation reserves the host's time with status `pending_calendar`. A repeat submission from the same open booking form uses its original booking and Calendar event identifiers. To reconcile a persistent pending row, restore the host's Calendar access and check their primary calendar for the event ID (the hex SHA-256 of `revfactor-booking:` plus the booking ID). Confirm the matching event and meeting link, or release the reservation only after verifying the provider has no matching event.
+
+Run `npm run test:booking` with `BOOKING_TEST_DATABASE_URL` pointing at a disposable, migrated PostgreSQL database to exercise overlapping reservations.

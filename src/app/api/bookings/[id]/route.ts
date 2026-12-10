@@ -7,11 +7,12 @@ const VALID_OUTCOMES = ['scheduled', 'completed', 'no_show', 'won', 'lost', 'not
 
 // PATCH - update a booking's outcome / note.
 // Super admins can update any booking; regular users only their own.
-export async function PATCH(req: NextRequest, { params }: { params: { id: string } }) {
+export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
   const me = await getSessionUser();
   if (!me || !me.active) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const booking = await prisma.booking.findUnique({ where: { id: params.id } });
+  const booking = await prisma.booking.findUnique({ where: { id } });
   if (!booking) return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
 
   if (me.role !== 'super_admin' && booking.userId !== me.id) {
@@ -33,7 +34,7 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
     updateData.outcomeNote = body.outcomeNote ? String(body.outcomeNote).slice(0, 2000) : null;
   }
 
-  const updated = await prisma.booking.update({ where: { id: params.id }, data: updateData });
+  const updated = await prisma.booking.update({ where: { id }, data: updateData });
 
   return NextResponse.json({
     booking: {
@@ -48,24 +49,24 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
 // DELETE - permanently remove a booking/lead (super admin only). Used to clean up
 // duplicate and test calls. Also removes the linked Google Calendar event (best-effort)
 // so no phantom event lingers on the rep's calendar.
-export async function DELETE(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
   const me = await getSessionUser();
   if (!me || !me.active) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   if (me.role !== 'super_admin') {
     return NextResponse.json({ error: 'Only a super admin can delete leads' }, { status: 403 });
   }
 
-  const booking = await prisma.booking.findUnique({ where: { id: params.id } });
+  const booking = await prisma.booking.findUnique({ where: { id } });
   if (!booking) return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
 
-  if (booking.calendarEventId) {
-    try {
-      await deleteCalendarEvent(booking.userId, booking.calendarEventId);
-    } catch (e) {
-      console.error('[delete booking] calendar event removal failed:', e);
-    }
+  if (booking.status === 'pending_calendar') {
+    return NextResponse.json({ error: 'Reconcile the pending Google Calendar event before deleting this booking.' }, { status: 409 });
+  }
+  if (booking.calendarEventId && !await deleteCalendarEvent(booking.userId, booking.calendarEventId)) {
+    return NextResponse.json({ error: 'Calendar removal is pending. Please retry.' }, { status: 503 });
   }
 
-  await prisma.booking.delete({ where: { id: params.id } });
+  await prisma.booking.delete({ where: { id } });
   return NextResponse.json({ success: true });
 }

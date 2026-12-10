@@ -88,7 +88,9 @@ export async function getBusyTimes(
       },
     });
 
-    const busySlots = response.data.calendars?.primary?.busy || [];
+    const primary = response.data.calendars?.primary;
+    if (!primary || primary.errors?.length || !Array.isArray(primary.busy)) throw new Error('Calendar availability unavailable');
+    const busySlots = primary.busy;
     console.log(`Freebusy for user ${userId} on ${date}: ${busySlots.length} busy slots`);
     return busySlots.map((slot) => ({
       start: slot.start || '',
@@ -96,7 +98,7 @@ export async function getBusyTimes(
     }));
   } catch (error: any) {
     console.error(`Error fetching busy times for user ${userId}:`, error?.message || error);
-    return [];
+    throw error;
   }
 }
 
@@ -133,7 +135,9 @@ export async function getBusyTimesRange(
       },
     });
 
-    const busySlots = response.data.calendars?.primary?.busy || [];
+    const primary = response.data.calendars?.primary;
+    if (!primary || primary.errors?.length || !Array.isArray(primary.busy)) throw new Error('Calendar availability unavailable');
+    const busySlots = primary.busy;
     console.log(`Freebusy range for user ${userId} (${fromDate} to ${toDate}): ${busySlots.length} busy slots`);
 
     // Group busy slots by date in the admin's timezone
@@ -174,7 +178,7 @@ export async function getBusyTimesRange(
     return byDate;
   } catch (error: any) {
     console.error(`Error fetching busy times range for user ${userId}:`, error?.message || error);
-    return {};
+    throw error;
   }
 }
 
@@ -191,8 +195,9 @@ export async function deleteCalendarEvent(userId: string, eventId: string): Prom
     await calendar.events.delete({ calendarId: 'primary', eventId, sendUpdates: 'none' });
     return true;
   } catch (error) {
-    console.error('Error deleting calendar event:', error);
-    return false;
+    // If a previous attempt removed the provider event, the local delete can safely resume.
+    const code = Number((error as { code?: unknown }).code);
+    return code === 404 || code === 410;
   }
 }
 
@@ -209,6 +214,7 @@ export async function deleteCalendarEvent(userId: string, eventId: string): Prom
 export async function createCalendarEvent(
   userId: string,
   params: {
+    eventId: string;
     summary: string;
     description: string;
     startTime: string; // ISO string
@@ -223,12 +229,14 @@ export async function createCalendarEvent(
 
   const calendar = getCalendarClient(accessToken);
 
+  let event;
   try {
     const response = await calendar.events.insert({
       calendarId: 'primary',
       conferenceDataVersion: 1,
       sendUpdates: 'all', // Google emails the lead the invite so the call is on their calendar
       requestBody: {
+        id: params.eventId,
         summary: params.summary,
         description: params.description,
         start: {
@@ -242,7 +250,7 @@ export async function createCalendarEvent(
         attendees: [{ email: params.attendeeEmail }],
         conferenceData: {
           createRequest: {
-            requestId: `revfactor-${Date.now()}`,
+            requestId: params.eventId,
             conferenceSolutionKey: { type: 'hangoutsMeet' },
           },
         },
@@ -258,16 +266,24 @@ export async function createCalendarEvent(
       },
     });
 
-    const event = response.data;
-    return {
-      id: event.id || '',
-      summary: event.summary || '',
-      start: event.start?.dateTime || '',
-      end: event.end?.dateTime || '',
-      meetLink: event.hangoutLink || undefined,
-    };
+    event = response.data;
   } catch (error) {
-    console.error('Error creating calendar event:', error);
-    return null;
+    const code = Number((error as { code?: unknown }).code);
+    if (code === 409) {
+      // A previous attempt may have created the event before our database acknowledged it.
+      const response = await calendar.events.get({ calendarId: 'primary', eventId: params.eventId });
+      event = response.data;
+    } else if ([400, 401, 403].includes(code)) {
+      return null;
+    } else {
+      throw error;
+    }
   }
+  return {
+    id: event.id || '',
+    summary: event.summary || '',
+    start: event.start?.dateTime || '',
+    end: event.end?.dateTime || '',
+    meetLink: event.hangoutLink || undefined,
+  };
 }

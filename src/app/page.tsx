@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 
 interface AvailableUser {
   id: string;
@@ -65,6 +65,7 @@ export default function BookingPage() {
 }
 
 function BookingWidget() {
+  const bookingAttempt = useRef({ key: '', id: '' });
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [slots, setSlots] = useState<Slot[]>([]);
   const [loading, setLoading] = useState(false);
@@ -186,9 +187,11 @@ function BookingWidget() {
     const hostEnd = selectedUser.hostEnd || selectedSlot.end;
 
     try {
+      const key = JSON.stringify([selectedUser.id, selectedDate, hostStart, hostEnd, formData.get('email')]);
+      if (bookingAttempt.current.key !== key) bookingAttempt.current = { key, id: crypto.randomUUID() };
       const res = await fetch('/api/book', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': bookingAttempt.current.id },
         body: JSON.stringify({
           date: selectedDate,
           startTime: hostStart,

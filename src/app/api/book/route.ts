@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { createHash, randomUUID } from 'node:crypto';
+import { listSlots } from '@/lib/available-slots';
+import { reserveBooking } from '@/lib/booking-reservation';
 import { prisma } from '@/lib/prisma';
 import { createCalendarEvent } from '@/lib/google-calendar';
 
@@ -24,7 +27,10 @@ async function deliverWebhook(
 }
 
 export async function POST(req: NextRequest) {
-  const body = await req.json();
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json({ error: 'Invalid booking request' }, { status: 400 });
+  }
   const { date, startTime, endTime, userId, visitorName, visitorEmail, visitorPhone, visitorAirbnbLink, visitorAddress, visitorHeardAbout, visitorReferralName, visitorNotes } = body;
 
   if (!date || !startTime || !endTime || !userId || !visitorName || !visitorEmail) {
@@ -41,19 +47,45 @@ export async function POST(req: NextRequest) {
 
   const companyName = process.env.NEXT_PUBLIC_COMPANY_NAME || 'RevFactor';
 
-  // Verify the user exists
+  const requestedId = req.headers.get('Idempotency-Key');
+  if (requestedId && !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(requestedId)) {
+    return NextResponse.json({ error: 'Invalid booking reference' }, { status: 400 });
+  }
+  const day = typeof date === 'string' ? new Date(date + 'T00:00:00Z') : null;
+  if (!day || !Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== date ||
+      ![startTime, endTime].every(t => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t)) ||
+      startTime >= endTime || [userId, visitorName, visitorEmail, visitorHeardAbout].some(v => typeof v !== 'string') ||
+      [visitorPhone, visitorAirbnbLink, visitorAddress, visitorReferralName, visitorNotes].some(v => v != null && typeof v !== 'string')) {
+    return NextResponse.json({ error: 'Invalid slot' }, { status: 400 });
+  }
+  const requestId = requestedId || randomUUID();
   const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (!user) {
-    return NextResponse.json({ error: 'Team member not found' }, { status: 404 });
-  }
+  if (!user) return NextResponse.json({ error: 'Team member not found' }, { status: 404 });
 
-  // Check for double booking
-  const existing = await prisma.booking.findFirst({
-    where: { userId, date, startTime, status: 'confirmed' },
-  });
-  if (existing) {
-    return NextResponse.json({ error: 'This slot is no longer available' }, { status: 409 });
+  const conflict = () => NextResponse.json({ error: 'This slot is no longer available' }, { status: 409 });
+  const confirmed = (booking: { id: string; date: string; startTime: string; endTime: string; meetLink: string | null }) =>
+    NextResponse.json({ booking: { id: booking.id, date: booking.date, startTime: booking.startTime,
+      endTime: booking.endTime, meetLink: booking.meetLink, hostName: user.name } });
+  let booking = await prisma.booking.findUnique({ where: { id: requestId } });
+  if (!booking) {
+    const offered = await listSlots(date, user.timezone, user.id);
+    if (!offered.slots.some(s => s.availableUsers.some(host => host.hostStart === startTime && host.hostEnd === endTime))) {
+      // Another delivery of this same request can win the slot while availability is loading.
+      const existing = await prisma.booking.findUnique({ where: { id: requestId } });
+      if (!existing) return conflict();
+      booking = existing;
+    }
+    if (!booking) booking = await reserveBooking(prisma, {
+      id: requestId, userId, date, startTime, endTime, visitorName, visitorEmail,
+      visitorPhone: visitorPhone || null, visitorAirbnbLink: visitorAirbnbLink || null,
+      visitorAddress: visitorAddress || null, visitorHeardAbout: visitorHeardAbout || null,
+      visitorReferralName: visitorReferralName || null, visitorNotes: visitorNotes || null,
+    });
   }
+  if (!booking || booking.userId !== userId || booking.date !== date || booking.startTime !== startTime ||
+      booking.endTime !== endTime || booking.visitorEmail !== visitorEmail) return conflict();
+  if (booking.status === 'confirmed') return confirmed(booking);
+  if (booking.status !== 'pending_calendar' || !user.active || !user.bookable) return conflict();
 
   // Build description with all visitor info
   const descriptionParts = [
@@ -82,6 +114,7 @@ export async function POST(req: NextRequest) {
   let calendarEvent = null;
   try {
     calendarEvent = await createCalendarEvent(userId, {
+      eventId: createHash('sha256').update('revfactor-booking:' + booking.id).digest('hex'),
       summary: `${companyName} Discovery Call - ${visitorName}`,
       description: descriptionParts.join('\n'),
       startTime: startDateTime,
@@ -90,45 +123,26 @@ export async function POST(req: NextRequest) {
       hostEmail: user.email || '',
       timezone: hostTimezone,
     });
-  } catch (e) {
-    console.error('Error creating calendar event:', e);
+  } catch {
+    // The provider may already have created this event. A retry uses the same event ID.
+    return NextResponse.json({ error: 'Calendar confirmation is pending. Please retry this booking.' }, { status: 503 });
   }
-
-  // Fail loudly: a booking with no event/link is a broken booking — no Meet link and no
-  // calendar invite for the lead. Rather than silently saving a phantom
-  // "confirmed" booking that lands on nobody's calendar, abort so the visitor can pick
-  // another time/host and the slot stays open. (This is the symptom that hid Ethan's
-  // missing calendar scope: bookings "succeeded" but no event or link was ever created.)
-  if (!calendarEvent || !calendarEvent.meetLink) {
-    console.error(
-      `Booking aborted — could not create calendar event/Meet link for host ${user.email} (${userId}). ` +
-      `Likely the host has not granted Google Calendar access or their token was revoked.`,
-    );
-    return NextResponse.json(
-      { error: "We couldn't finalize this booking. Please choose another time, or contact us if it keeps happening." },
-      { status: 502 },
-    );
+  if (!calendarEvent) {
+    // A previous delivery may already have created the event before access changed.
+    return NextResponse.json({ error: 'Calendar confirmation is pending. Please retry this booking.' }, { status: 503 });
   }
-
-  // Save booking in database
-  const booking = await prisma.booking.create({
-    data: {
-      userId,
-      date,
-      startTime,
-      endTime,
-      visitorName,
-      visitorEmail,
-      visitorPhone: visitorPhone || null,
-      visitorAirbnbLink: visitorAirbnbLink || null,
-      visitorAddress: visitorAddress || null,
-      visitorHeardAbout: visitorHeardAbout || null,
-      visitorReferralName: visitorReferralName || null,
-      visitorNotes: visitorNotes || null,
-      meetLink: calendarEvent?.meetLink || null,
-      calendarEventId: calendarEvent?.id || null,
-    },
+  if (!calendarEvent.meetLink) {
+    return NextResponse.json({ error: 'The meeting link is pending. Please retry this booking.' }, { status: 503 });
+  }
+  const saved = await prisma.booking.updateMany({
+    where: { id: booking.id, status: 'pending_calendar' },
+    data: { status: 'confirmed', calendarEventId: calendarEvent.id, meetLink: calendarEvent.meetLink },
   });
+  if (!saved.count) {
+    const concurrent = await prisma.booking.findUnique({ where: { id: booking.id } });
+    return concurrent?.status === 'confirmed' ? confirmed(concurrent) : conflict();
+  }
+  booking.meetLink = calendarEvent.meetLink;
 
   // Keep the function alive until downstream systems accept the booking. Vercel can
   // terminate unawaited requests as soon as the response is returned.
@@ -195,14 +209,5 @@ export async function POST(req: NextRequest) {
 
   await Promise.all(webhookDeliveries);
 
-  return NextResponse.json({
-    booking: {
-      id: booking.id,
-      date: booking.date,
-      startTime: booking.startTime,
-      endTime: booking.endTime,
-      meetLink: booking.meetLink,
-      hostName: user.name,
-    },
-  });
+  return confirmed(booking);
 }
